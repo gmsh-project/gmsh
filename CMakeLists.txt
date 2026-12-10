@@ -1810,6 +1810,15 @@ if(ENABLE_BUILD_SHARED OR ENABLE_BUILD_DYNAMIC)
       # hide all symbols by default (if not exporting the private API); symbols to
       # export should be marked with __attribute__ ((visibility("default")))
       set_target_properties(shared PROPERTIES COMPILE_FLAGS "-fvisibility=hidden")
+    else()
+      # the bundled METIS (64-bit idx_t) is compiled into the library: exported,
+      # it would replace the METIS of the program (e.g. the 32-bit one MUMPS calls)
+      foreach(FILE ${GMSH_SRC})
+        if(FILE MATCHES "^contrib/metis/.*\\.c$")
+          set_source_files_properties(${FILE} PROPERTIES
+            COMPILE_OPTIONS -fvisibility=hidden)
+        endif()
+      endforeach()
     endif()
     # hide all symbols from static libs linked into the shared Gmsh lib (this is
     # easier than recompiling all the dependencies with -fvisibility=hidden)
