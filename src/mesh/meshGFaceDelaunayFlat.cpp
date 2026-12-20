@@ -76,45 +76,62 @@ inline bool intersection_segments_2(double *p1, double *p2, double *q1,
   return 1;
 }
 
+// Metric (a b; b d) of one step, with the diagonal test and the doubled
+// coefficients resolved once: a cavity walk tests every neighbor in the same
+// metric. two_a holds 2.*a so the per-neighbor formulas do not recompute it.
+struct flatMetric {
+  double a, b, d;
+  double two_a, two_b, two_d;
+  bool diagonal;
+
+  explicit flatMetric(const double *metric)
+    : a(metric[0]), b(metric[1]), d(metric[2]), two_a(2. * metric[0]),
+      two_b(2. * metric[1]), two_d(2. * metric[2]),
+      diagonal(metric[1] == 0.0)
+  {
+  }
+};
+
 // Circumcenter x and squared circumradius Radius2 of the triangle (pa,pb,pc)
 // in the metric (a b; b d): x is equidistant from the three points, i.e.
 // (x-pb) M (x-pb) = (x-pa) M (x-pa) and the same for pc, a linear 2x2 system.
 // Same formulas as algo 6 (circumCenterMetric in
 // meshGFaceDelaunay.cpp); x is (0,0) if the system is singular.
-void circumCenterMetric(double *pa, double *pb, double *pc,
-                        const double *metric, double *x, double &Radius2)
+template <bool diagonal>
+inline void circumCenterMetric(const double *pa, const double *pb,
+                               const double *pc, const flatMetric &m,
+                               double *x, double &Radius2)
 {
   double sys[2][2];
   double rhs[2];
 
-  const double a = metric[0];
-  const double b = metric[1];
-  const double d = metric[2];
+  const double a = m.a;
+  const double d = m.d;
 
-  if(b == 0.0) {
+  if constexpr(diagonal) {
     // Diagonal metric: the cross terms "+ 2*b*(...)" are exactly zero, so
     // drop them. Bit-identical to the general branch below (adding 0.0),
     // with ~25% fewer operations. This is the common case.
-    sys[0][0] = 2. * a * (pa[0] - pb[0]);
-    sys[0][1] = 2. * d * (pa[1] - pb[1]);
-    sys[1][0] = 2. * a * (pa[0] - pc[0]);
-    sys[1][1] = 2. * d * (pa[1] - pc[1]);
+    sys[0][0] = m.two_a * (pa[0] - pb[0]);
+    sys[0][1] = m.two_d * (pa[1] - pb[1]);
+    sys[1][0] = m.two_a * (pa[0] - pc[0]);
+    sys[1][1] = m.two_d * (pa[1] - pc[1]);
     rhs[0] =
       a * (pa[0] * pa[0] - pb[0] * pb[0]) + d * (pa[1] * pa[1] - pb[1] * pb[1]);
     rhs[1] =
       a * (pa[0] * pa[0] - pc[0] * pc[0]) + d * (pa[1] * pa[1] - pc[1] * pc[1]);
   }
   else {
-    sys[0][0] = 2. * a * (pa[0] - pb[0]) + 2. * b * (pa[1] - pb[1]);
-    sys[0][1] = 2. * d * (pa[1] - pb[1]) + 2. * b * (pa[0] - pb[0]);
-    sys[1][0] = 2. * a * (pa[0] - pc[0]) + 2. * b * (pa[1] - pc[1]);
-    sys[1][1] = 2. * d * (pa[1] - pc[1]) + 2. * b * (pa[0] - pc[0]);
+    sys[0][0] = m.two_a * (pa[0] - pb[0]) + m.two_b * (pa[1] - pb[1]);
+    sys[0][1] = m.two_d * (pa[1] - pb[1]) + m.two_b * (pa[0] - pb[0]);
+    sys[1][0] = m.two_a * (pa[0] - pc[0]) + m.two_b * (pa[1] - pc[1]);
+    sys[1][1] = m.two_d * (pa[1] - pc[1]) + m.two_b * (pa[0] - pc[0]);
     rhs[0] = a * (pa[0] * pa[0] - pb[0] * pb[0]) +
              d * (pa[1] * pa[1] - pb[1] * pb[1]) +
-             2. * b * (pa[0] * pa[1] - pb[0] * pb[1]);
+             m.two_b * (pa[0] * pa[1] - pb[0] * pb[1]);
     rhs[1] = a * (pa[0] * pa[0] - pc[0] * pc[0]) +
              d * (pa[1] * pa[1] - pc[1] * pc[1]) +
-             2. * b * (pa[0] * pa[1] - pc[0] * pc[1]);
+             m.two_b * (pa[0] * pa[1] - pc[0] * pc[1]);
   }
 
   // Inlined sys2x2 (Numeric.cpp), which is otherwise a cross-TU call per
@@ -134,7 +151,8 @@ void circumCenterMetric(double *pa, double *pb, double *pc,
 
   Radius2 =
     (x[0] - pa[0]) * (x[0] - pa[0]) * a + (x[1] - pa[1]) * (x[1] - pa[1]) * d;
-  if(b != 0.0) Radius2 += 2. * (x[0] - pa[0]) * (x[1] - pa[1]) * b;
+  if constexpr(!diagonal)
+    Radius2 += 2. * (x[0] - pa[0]) * (x[1] - pa[1]) * m.b;
 }
 
 double lengthMetric(const double p[2], const double q[2],
@@ -189,6 +207,8 @@ struct flatEdgeFace {
   int ori;
 
   flatEdgeFace(const flatMeshData &data, std::size_t t, int iFac);
+  flatEdgeFace(const std::array<std::size_t, 3> &tri, std::size_t t,
+               int iFac);
 
   inline bool operator<(const flatEdgeFace &other) const
   {
@@ -317,7 +337,9 @@ struct flatMeshData {
   std::array<std::size_t, 3> faceKey(std::size_t t) const
   {
     std::array<std::size_t, 3> key = triangles[t];
-    std::sort(key.begin(), key.end());
+    if(key[1] < key[0]) std::swap(key[0], key[1]);
+    if(key[2] < key[1]) std::swap(key[1], key[2]);
+    if(key[1] < key[0]) std::swap(key[0], key[1]);
     return key;
   }
 };
@@ -359,13 +381,14 @@ struct flatQueueCompare {
 //
 // What the queue holds depends on the algorithm: the frontal one keeps only
 // the active front (a triangle enters when it has an edge on the front),
-// while the plain Delaunay one keeps every triangle of the mesh, exactly as
-// its std::set counterpart does.
+// while the plain Delaunay one keeps every triangle large enough to refine
+// (circumRadius >= LIMIT_), matching the radius where its loop stops.
 struct flatQueue {
   flatMeshData *data;
   flatQueueCompare compare;
   std::vector<flatQueueEntry> heap;
-  // false = hold every triangle (plain Delaunay), true = hold the front only
+  // false = hold every triangle large enough to refine (plain Delaunay),
+  // true = hold the front only
   bool frontOnly = true;
 
   explicit flatQueue(flatMeshData *d) : data(d), compare{d} {}
@@ -540,17 +563,22 @@ std::size_t addTriangle(flatMeshData &data,
                        source);
 }
 
-flatEdgeFace::flatEdgeFace(const flatMeshData &data, std::size_t t,
-                                 int iFac)
+flatEdgeFace::flatEdgeFace(const std::array<std::size_t, 3> &tri,
+                           std::size_t t, int iFac)
   : t1(t), i1(iFac), ori(1)
 {
-  const std::array<std::size_t, 3> &tri = data.triangles[t1];
   v[0] = tri[iFac == 0 ? 2 : iFac - 1];
   v[1] = tri[iFac];
   if(v[0] > v[1]) {
     ori = -1;
     std::swap(v[0], v[1]);
   }
+}
+
+flatEdgeFace::flatEdgeFace(const flatMeshData &data, std::size_t t,
+                                 int iFac)
+  : flatEdgeFace(data.triangles[t], t, iFac)
+{
 }
 
 // Per-vertex mesh size of the initial mesh: length of the shortest incident
@@ -788,7 +816,34 @@ void circumCenterMetric(std::size_t base, const double *metric,
   double pa[2] = {data.Us[tri[0]], data.Vs[tri[0]]};
   double pb[2] = {data.Us[tri[1]], data.Vs[tri[1]]};
   double pc[2] = {data.Us[tri[2]], data.Vs[tri[2]]};
-  circumCenterMetric(pa, pb, pc, metric, x, Radius2);
+  const flatMetric m(metric);
+  if(m.diagonal)
+    circumCenterMetric<true>(pa, pb, pc, m, x, Radius2);
+  else
+    circumCenterMetric<false>(pa, pb, pc, m, x, Radius2);
+}
+
+// Is uv inside the metric circumcircle of triangle tri in metric m? Same
+// arithmetic as inCircumCircleAniso with a caller-supplied metric, fused and
+// inlined for the cavity walk where the metric is loop-invariant.
+template <bool diagonal>
+inline bool inCircumCircleMetric(const std::array<std::size_t, 3> &tri,
+                                 const flatMetric &m, const double *uv,
+                                 const flatMeshData &data)
+{
+  double pa[2] = {data.Us[tri[0]], data.Vs[tri[0]]};
+  double pb[2] = {data.Us[tri[1]], data.Vs[tri[1]]};
+  double pc[2] = {data.Us[tri[2]], data.Vs[tri[2]]};
+  double x[2], Radius2;
+  circumCenterMetric<diagonal>(pa, pb, pc, m, x, Radius2);
+
+  const double d0 = (x[0] - uv[0]);
+  const double d1 = (x[1] - uv[1]);
+  // the cross term is exactly 0 for a diagonal metric (common case); skip
+  // it then (bit-identical, adding 0.0)
+  double d3 = d0 * d0 * m.a + d1 * d1 * m.d;
+  if constexpr(!diagonal) d3 += 2.0 * d0 * d1 * m.b;
+  return d3 < Radius2;
 }
 
 // Is uv inside the metric circumcircle of triangle base? Same computation as
@@ -809,33 +864,30 @@ int inCircumCircleAniso(GFace *gf, std::size_t base, const double *uv,
     return d0 * d0 + d1 * d1 < cc[2];
   }
 
-  double x[2], Radius2;
-  double metric[3];
-  if(!metricb) {
+  const double *metric = metricb;
+  double built[3];
+  if(!metric) {
     const std::array<std::size_t, 3> &tri = data.triangles[base];
     double pa[2] = {
       (data.Us[tri[0]] + data.Us[tri[1]] + data.Us[tri[2]]) * ONE_THIRD,
       (data.Vs[tri[0]] + data.Vs[tri[1]] + data.Vs[tri[2]]) * ONE_THIRD};
-    buildMetric(gf, pa, metric);
+    buildMetric(gf, pa, built);
+    metric = built;
   }
-  else {
-    metric[0] = metricb[0];
-    metric[1] = metricb[1];
-    metric[2] = metricb[2];
-  }
-  circumCenterMetric(base, metric, data, x, Radius2);
+  const std::array<std::size_t, 3> &tri = data.triangles[base];
+  const flatMetric m(metric);
+  if(m.diagonal) return inCircumCircleMetric<true>(tri, m, uv, data);
+  return inCircumCircleMetric<false>(tri, m, uv, data);
+}
 
-  const double a = metric[0];
-  const double b = metric[1];
-  const double d = metric[2];
-
-  const double d0 = (x[0] - uv[0]);
-  const double d1 = (x[1] - uv[1]);
-  // the cross term is exactly 0 for a diagonal metric (common case); skip
-  // it then (bit-identical, adding 0.0)
-  double d3 = d0 * d0 * a + d1 * d1 * d;
-  if(b != 0.0) d3 += 2.0 * d0 * d1 * b;
-  return d3 < Radius2;
+// Cache-line hint for the random per-slot arrays walked in findCavityAniso.
+inline void prefetchLine(const void *p)
+{
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p);
+#else
+  (void)p;
+#endif
 }
 
 // Grow the cavity of triangles whose metric circumcircle contains the new
@@ -845,9 +897,11 @@ int inCircumCircleAniso(GFace *gf, std::size_t base, const double *uv,
 // explicit stack of triangle ids; only the order in which entries are
 // collected differs, which permutes triangle slot reuse and therefore the
 // element order of the final export.
-void findCavityAniso(GFace *gf, std::vector<flatEdgeFace> &shell,
-                     std::vector<std::size_t> &cavity, double *metric,
-                     double *param, std::size_t t, flatMeshData &data)
+template <bool diagonal>
+void findCavityAnisoLoop(std::vector<flatEdgeFace> &shell,
+                         std::vector<std::size_t> &cavity,
+                         const flatMetric &m, double *param, std::size_t t,
+                         flatMeshData &data)
 {
   shell.clear();
   cavity.clear();
@@ -855,8 +909,7 @@ void findCavityAniso(GFace *gf, std::vector<flatEdgeFace> &shell,
   const bool noInternal = data.internalEdgeIds.empty();
   // in fast mode the isotropic circle test is hoisted out of the walk and
   // inlined: one branch per cavity instead of one call per edge
-  const bool iso = data.fastCircles && metric && metric[1] == 0.0 &&
-                   metric[0] == metric[2];
+  const bool iso = data.fastCircles && diagonal && m.a == m.d;
   const double pu = param[0], pv = param[1];
 
   std::vector<std::size_t> &stack = data.cavityStack;
@@ -866,37 +919,67 @@ void findCavityAniso(GFace *gf, std::vector<flatEdgeFace> &shell,
   while(!stack.empty()) {
     const std::size_t current = stack.back();
     stack.pop_back();
-    if(data.flags[current] & TRI_DELETED) continue;
-    data.flags[current] |= TRI_DELETED;
+    const TriangleFlag currentFlags = data.flags[current];
+    if(currentFlags & TRI_DELETED) continue;
+    data.flags[current] = currentFlags | TRI_DELETED;
     cavity.push_back(current);
 
+    const std::array<std::size_t, 3> tri = data.triangles[current];
+    const std::array<std::size_t, 3> ne = data.neigh[current];
     for(int i = 0; i < 3; i++) {
-      const std::size_t neigh = data.neigh[current][i];
-      flatEdgeFace exf(data, current, i);
-      // take care of untouchable internal edges; exf.v is sorted and
-      // internalEdgeIds stores sorted id pairs
-      const bool internal =
-        !noInternal && std::binary_search(data.internalEdgeIds.begin(),
-                                          data.internalEdgeIds.end(),
-                                          std::make_pair(exf.v[0], exf.v[1]));
-      if(neigh == FLAT_NONE || internal) { shell.push_back(exf); }
-      else if(!(data.flags[neigh] & TRI_DELETED)) {
-        bool circ;
-        if(iso) {
-          const std::array<double, 3> &cc = data.circumCircle[neigh];
-          const double d0 = cc[0] - pu;
-          const double d1 = cc[1] - pv;
-          circ = d0 * d0 + d1 * d1 < cc[2];
-        }
-        else
-          circ = inCircumCircleAniso(gf, neigh, param, metric, data);
-        if(circ)
-          stack.push_back(neigh);
-        else
-          shell.push_back(exf);
+      const std::size_t nb = ne[i];
+      if(nb == FLAT_NONE) continue;
+      prefetchLine(&data.flags[nb]);
+      prefetchLine(&data.triangles[nb]);
+      prefetchLine(&data.neigh[nb]);
+      if(iso) prefetchLine(&data.circumCircle[nb]);
+    }
+
+    for(int i = 0; i < 3; i++) {
+      const std::size_t neigh = ne[i];
+      if(neigh == FLAT_NONE) {
+        shell.push_back(flatEdgeFace(tri, current, i));
+        continue;
       }
+      if(!noInternal) {
+        flatEdgeFace exf(tri, current, i);
+        // take care of untouchable internal edges; exf.v is sorted and
+        // internalEdgeIds stores sorted id pairs
+        if(std::binary_search(data.internalEdgeIds.begin(),
+                              data.internalEdgeIds.end(),
+                              std::make_pair(exf.v[0], exf.v[1]))) {
+          shell.push_back(exf);
+          continue;
+        }
+      }
+      if(data.flags[neigh] & TRI_DELETED) continue;
+      bool circ;
+      if(iso) {
+        const std::array<double, 3> &cc = data.circumCircle[neigh];
+        const double d0 = cc[0] - pu;
+        const double d1 = cc[1] - pv;
+        circ = d0 * d0 + d1 * d1 < cc[2];
+      }
+      else
+        circ = inCircumCircleMetric<diagonal>(data.triangles[neigh], m, param,
+                                              data);
+      if(circ)
+        stack.push_back(neigh);
+      else
+        shell.push_back(flatEdgeFace(tri, current, i));
     }
   }
+}
+
+void findCavityAniso(std::vector<flatEdgeFace> &shell,
+                     std::vector<std::size_t> &cavity, double *metric,
+                     double *param, std::size_t t, flatMeshData &data)
+{
+  const flatMetric m(metric);
+  if(m.diagonal)
+    findCavityAnisoLoop<true>(shell, cavity, m, param, t, data);
+  else
+    findCavityAnisoLoop<false>(shell, cavity, m, param, t, data);
 }
 
 bool invMapUV(std::size_t t, double *p, const flatMeshData &data,
@@ -927,20 +1010,20 @@ bool invMapUV(std::size_t t, double *p, const flatMeshData &data,
          uv[1] <= 1. + tol && 1. - uv[0] - uv[1] > -tol;
 }
 
-inline double getSurfUV(const std::array<std::size_t, 3> &tri,
-                        const flatMeshData &data)
+inline double getSurfUV(double u1, double v1, double u2, double v2,
+                        double u3, double v3)
 {
-  double u1 = data.Us[tri[0]];
-  double v1 = data.Vs[tri[0]];
-  double u2 = data.Us[tri[1]];
-  double v2 = data.Vs[tri[1]];
-  double u3 = data.Us[tri[2]];
-  double v3 = data.Vs[tri[2]];
-
   const double vv1[2] = {u2 - u1, v2 - v1};
   const double vv2[2] = {u3 - u1, v3 - v1};
 
   return 0.5 * (vv1[0] * vv2[1] - vv1[1] * vv2[0]);
+}
+
+inline double getSurfUV(const std::array<std::size_t, 3> &tri,
+                        const flatMeshData &data)
+{
+  return getSurfUV(data.Us[tri[0]], data.Vs[tri[0]], data.Us[tri[1]],
+                   data.Vs[tri[1]], data.Us[tri[2]], data.Vs[tri[2]]);
 }
 
 inline double getSurfUV(std::size_t t, const flatMeshData &data)
@@ -1081,19 +1164,29 @@ int insertVertexB(std::vector<flatEdgeFace> &shell,
   const std::array<double, 3> &pvv = data.vxyz[iv];
   constexpr double cosThreshSq = (2. * .9999) * (2. * .9999);
 
+  // after orderShell each shell edge ends where the next starts, so carry
+  // the end vertex's scattered fields into the next iteration
+  const double uiv = data.Us[iv], viv = data.Vs[iv];
+  const std::size_t first0 = shellStart(shell.front());
+  double size0 = data.vSizes[first0];
+  double sizeBGM0 = data.vSizesBGM[first0];
+  std::array<double, 3> pv0 = data.vxyz[first0];
+  char dim0 = data.vdim[first0];
+  double u0 = data.Us[first0], v0 = data.Vs[first0];
+
   for(auto it = shell.begin(); it != shell.end(); ++it) {
-    const std::size_t i0 = shellStart(*it);
     const std::size_t i1 = shellEnd(*it);
+    const double size1 = data.vSizes[i1];
+    const double sizeBGM1 = data.vSizesBGM[i1];
+    const std::array<double, 3> pv1 = data.vxyz[i1];
+    const char dim1 = data.vdim[i1];
+    const double u1 = data.Us[i1], v1 = data.Vs[i1];
 
     {
-      const double lc =
-        ONE_THIRD * (data.vSizes[i0] + data.vSizes[i1] + vSizeIv);
-      const double lcBGM =
-        ONE_THIRD * (data.vSizesBGM[i0] + data.vSizesBGM[i1] + vSizeBGMIv);
+      const double lc = ONE_THIRD * (size0 + size1 + vSizeIv);
+      const double lcBGM = ONE_THIRD * (sizeBGM0 + sizeBGM1 + vSizeBGMIv);
       const double LL = std::min(lc, lcBGM);
 
-      const std::array<double, 3> &pv0 = data.vxyz[i0];
-      const std::array<double, 3> &pv1 = data.vxyz[i1];
       auto dist3sq = [](const std::array<double, 3> &a,
                         const std::array<double, 3> &b) {
         const double dx = a[0] - b[0];
@@ -1107,7 +1200,7 @@ int insertVertexB(std::vector<flatEdgeFace> &shell,
       const double h = LL * .5;
       bool tooClose = d1sq < h * h || d2sq < h * h;
 
-      if(!tooClose && data.vdim[i0] != 2 && data.vdim[i1] != 2) {
+      if(!tooClose && dim0 != 2 && dim1 != 2) {
         // d4 = |v0v1 x v0v| / d3 < 0.4 LL  <=>  |cross|^2 < (0.4 LL)^2 d3^2
         const double ax = pv1[0] - pv0[0], ay = pv1[1] - pv0[1],
                      az = pv1[2] - pv0[2];
@@ -1127,8 +1220,7 @@ int insertVertexB(std::vector<flatEdgeFace> &shell,
       if(tooClose) onePointIsTooClose = true;
     }
 
-    const std::array<std::size_t, 3> tri = {{i0, i1, iv}};
-    double ss = std::abs(getSurfUV(tri, data));
+    double ss = std::abs(getSurfUV(u0, v0, u1, v1, uiv, viv));
     if(ss < 1.e-25) ss = 1.e22;
     newArea += ss;
 
@@ -1136,6 +1228,13 @@ int insertVertexB(std::vector<flatEdgeFace> &shell,
     if(otherSide != FLAT_NONE &&
        findOtherSideSlot(data, otherSide, it->t1) < 0)
       return -7;
+
+    size0 = size1;
+    sizeBGM0 = sizeBGM1;
+    pv0 = pv1;
+    dim0 = dim1;
+    u0 = u1;
+    v0 = v1;
   }
 
   // for adding a point we require that the area remains the same after
@@ -1148,31 +1247,41 @@ int insertVertexB(std::vector<flatEdgeFace> &shell,
     // released only after the sweep, so the neigh[] rows of the deleted
     // cavity triangles read by the wiring stay valid.
     std::vector<std::size_t> &new_cavity = data.newCavityBuffer;
-    new_cavity.clear();
-    new_cavity.reserve(shell.size() * 2);
+    // only the frontal pass reads this list
+    if(activeTets.frontOnly) {
+      new_cavity.clear();
+      new_cavity.reserve(shell.size() * 2);
+    }
 
     std::size_t first = FLAT_NONE;
     std::size_t prev = FLAT_NONE;
+    double prevSize = data.vSizes[first0];
+    double prevSizeBGM = data.vSizesBGM[first0];
     for(auto it = shell.begin(); it != shell.end(); ++it) {
       const std::size_t i0 = shellStart(*it);
       const std::size_t i1 = shellEnd(*it);
+      const double curSize = data.vSizes[i1];
+      const double curSizeBGM = data.vSizesBGM[i1];
 
-      const double lc =
-        ONE_THIRD * (data.vSizes[i0] + data.vSizes[i1] + vSizeIv);
+      const double lc = ONE_THIRD * (prevSize + curSize + vSizeIv);
       const double lcBGM =
-        ONE_THIRD * (data.vSizesBGM[i0] + data.vSizesBGM[i1] + vSizeBGMIv);
+        ONE_THIRD * (prevSizeBGM + curSizeBGM + vSizeBGMIv);
       const double radiusLc = data.extend1d ? std::min(lc, lcBGM) : lcBGM;
+      prevSize = curSize;
+      prevSizeBGM = curSizeBGM;
 
       const std::size_t otherSide = data.neigh[it->t1][it->i1];
       const std::size_t nt = addTriangle(data, {{i0, i1, iv}}, radiusLc, gf);
-      new_cavity.push_back(nt);
-      // plain Delaunay: every triangle is a candidate, so queue it right
-      // away (the front filter below is for the frontal algorithm only)
-      if(!activeTets.frontOnly) activeTets.push(nt);
+      if(activeTets.frontOnly)
+        new_cavity.push_back(nt);
+      // plain Delaunay: queue every candidate the main loop can pop; the
+      // negated break test also keeps a NaN radius queued like the loop does
+      else if(!(data.circumRadius[nt] < LIMIT_))
+        activeTets.push(nt);
 
       data.neigh[nt][1] = otherSide;
       if(otherSide != FLAT_NONE) {
-        new_cavity.push_back(otherSide);
+        if(activeTets.frontOnly) new_cavity.push_back(otherSide);
         for(int f = 0; f < 3; f++) {
           if(data.neigh[otherSide][f] == it->t1) {
             data.neigh[otherSide][f] = nt;
@@ -1237,7 +1346,7 @@ bool insertAPoint(GFace *gf, double center[2], double metric[3],
 
   // if the point is able to break the bad triangle "worst"
   if(inCircumCircleAniso(gf, worst, center, metric, data)) {
-    findCavityAniso(gf, shell, cavity, metric, center, worst, data);
+    findCavityAniso(shell, cavity, metric, center, worst, data);
     for(auto itc = cavity.begin(); itc != cavity.end(); ++itc) {
       if(invMapUV(*itc, center, data, uv, 1.e-8)) {
         ptin = *itc;
@@ -1248,7 +1357,7 @@ bool insertAPoint(GFace *gf, double center[2], double metric[3],
   else {
     ptin = search4Triangle(worst, center, data, uv);
     if(ptin != FLAT_NONE) {
-      findCavityAniso(gf, shell, cavity, metric, center, ptin, data);
+      findCavityAniso(shell, cavity, metric, center, ptin, data);
     }
   }
 
@@ -1536,27 +1645,26 @@ void transferDataStructure(GFace *gf, flatMeshData &data,
   // triplet - which is the order the std::set of the classic kernel is
   // drained in, so the elements land in the mesh in the same order and the
   // reference triangle the orientation pass picks is the same one.
-  std::vector<std::size_t> order;
+  std::vector<flatQueueEntry> order;
   order.reserve(data.triangles.size());
   for(std::size_t t = 0; t < data.triangles.size(); t++) {
     if(data.flags[t] & TRI_DELETED) {
       if(data.sourceTriangles[t]) delete data.sourceTriangles[t];
       continue;
     }
-    order.push_back(t);
+    order.push_back({data.circumRadius[t], t});
   }
   {
     flatQueueCompare cmp{&data};
     std::sort(order.begin(), order.end(),
-              [&](std::size_t a, std::size_t b) {
-                return cmp({data.circumRadius[b], b},
-                           {data.circumRadius[a], a});
+              [&](const flatQueueEntry &a, const flatQueueEntry &b) {
+                return cmp(b, a);
               });
   }
   releaseVector(data.circumRadius);
 
   for(std::size_t k = 0; k < order.size(); k++) {
-    const std::size_t t = order[k];
+    const std::size_t t = order[k].t;
     const std::array<std::size_t, 3> &tri = data.triangles[t];
     MTriangle *mt = data.sourceTriangles[t] ?
                       data.sourceTriangles[t] :
@@ -1621,8 +1729,9 @@ void bowyerWatsonFlat(GFace *gf, int MAXPNT,
 {
   flatMeshData DATA;
   flatQueue AllTris(&DATA);
-  // unlike the frontal algorithm, the queue is the whole mesh ordered by
-  // decreasing circumradius, and refinement stops when its top is small
+  // unlike the frontal algorithm, the queue holds only triangles large enough
+  // to refine, ordered by decreasing circumradius; refinement stops when it
+  // is empty or its top is small
   AllTris.frontOnly = false;
   if(!buildMeshGenerationDataStructures(gf, DATA, equivalence,
                                         parametricCoordinates)) {
@@ -1635,8 +1744,10 @@ void bowyerWatsonFlat(GFace *gf, int MAXPNT,
     return;
   }
 
+  // the loop breaks on a top radius below LIMIT_, so smaller triangles would
+  // never be popped for refinement; the negated break test keeps NaN queued
   for(std::size_t t = 0; t < DATA.triangles.size(); t++)
-    AllTris.pushUnordered(t);
+    if(!(DATA.circumRadius[t] < LIMIT_)) AllTris.pushUnordered(t);
   AllTris.makeHeap();
 
   int ITER = 0;

@@ -4,6 +4,7 @@
 // Please report all issues on https://gitlab.onelab.info/gmsh/gmsh/issues.
 
 #include <cstdint>
+#include <cstring>
 #include <unordered_map>
 #include <algorithm>
 #include <array>
@@ -553,6 +554,11 @@ struct elementQuality {
   }
 };
 
+static bool _sameBits(double a, double b)
+{
+  return std::memcmp(&a, &b, sizeof(double)) == 0;
+}
+
 // Everything needed to test the relocation of a vertex inside its star (the
 // elements that surround it), fetched once per vertex: the parametric and
 // cartesian coordinates of the corners, which corner is the relocated
@@ -561,6 +567,13 @@ struct elementQuality {
 // (ordered like the eta of etaShapeMeasure, up to round-off - see
 // elementQuality) of the whole star for a candidate position of the vertex.
 struct vertexStar {
+  // fixed corners B, C of a first order triangle whose third corner moves;
+  // e = C - B is the fixed edge opposite the moved corner
+  struct triGeometry {
+    double B[3];
+    double e[3];
+    double e2;
+  };
   MElement *const *elements;
   std::size_t n;
   std::vector<double> u, v; // parametric coordinates, 4 corners per element
@@ -568,17 +581,21 @@ struct vertexStar {
   std::vector<int> nv; // number of corners of each element
   std::vector<int> iver; // corner index of the relocated vertex
   std::vector<char> isTri; // first order triangle?
+  std::vector<triGeometry> tri; // fixed geometry of first order triangles
   bool exactTies; // near-ties of the qualities decided exactly?
   void build(GFace *gf, MVertex *ver, MElement *const *lt, std::size_t nlt)
   {
     elements = lt;
     n = nlt;
-    u.resize(4 * n);
-    v.resize(4 * n);
-    p.resize(12 * n);
-    nv.resize(n);
-    iver.resize(n);
-    isTri.resize(n);
+    // grow only: shrinking would reinitialise the slots when the next star
+    // is larger
+    if(u.size() < 4 * n) u.resize(4 * n);
+    if(v.size() < 4 * n) v.resize(4 * n);
+    if(p.size() < 12 * n) p.resize(12 * n);
+    if(nv.size() < n) nv.resize(n);
+    if(iver.size() < n) iver.resize(n);
+    if(isTri.size() < n) isTri.resize(n);
+    if(tri.size() < n) tri.resize(n);
     exactTies = (CTX::instance()->mesh.flatRefine2D != 2);
     for(std::size_t i = 0; i < n; i++) {
       MElement *e = lt[i];
@@ -615,6 +632,29 @@ struct vertexStar {
         p[12 * i + 3 * j + 1] = w->y();
         p[12 * i + 3 * j + 2] = w->z();
       }
+      if(isTri[i] && iver[i] >= 0 && iver[i] < 3) {
+        int k = iver[i];
+        const double *pt = &p[12 * i];
+        const double *pb, *pc;
+        if(k == 0) {
+          pb = pt + 3;
+          pc = pt + 6;
+        }
+        else if(k == 1) {
+          pb = pt;
+          pc = pt + 6;
+        }
+        else {
+          pb = pt;
+          pc = pt + 3;
+        }
+        triGeometry &g = tri[i];
+        for(int c = 0; c < 3; c++) {
+          g.B[c] = pb[c];
+          g.e[c] = pc[c] - pb[c];
+        }
+        g.e2 = g.e[0] * g.e[0] + g.e[1] * g.e[1] + g.e[2] * g.e[2];
+      }
     }
   }
   // area formula of surfaceFaceUV(element, gf, false) on the cached corners
@@ -644,26 +684,58 @@ struct vertexStar {
   // parametric position `uvVer` and cartesian position `xyzVer`; for the
   // (rare) elements that are not first order triangles the quality is
   // evaluated on the mesh, so the relocated vertex itself must be at
-  // `xyzVer` when calling this
-  void evaluate(const SPoint2 &uvVer, const double *xyzVer, double &surface_,
-                elementQuality &minq)
+  // `xyzVer` when calling this. With `oldMinq`, return false early once the
+  // running minimum is clearly lower than `oldMinq` or the partial area
+  // exceeds `surfaceLimit`; near ties stay for the full scan
+  bool evaluate(const SPoint2 &uvVer, const double *xyzVer, double &surface_,
+                elementQuality &minq,
+                const elementQuality *oldMinq = nullptr,
+                double surfaceLimit = std::numeric_limits<double>::infinity())
   {
     surface_ = 0;
     elementQuality q;
     for(std::size_t i = 0; i < n; i++) {
       int k = iver[i];
-      if(k >= 0 && k < 4) {
-        u[4 * i + k] = uvVer.x();
-        v[4 * i + k] = uvVer.y();
-        double *pk = &p[12 * i + 3 * k];
-        pk[0] = xyzVer[0];
-        pk[1] = xyzVer[1];
-        pk[2] = xyzVer[2];
-      }
-      surface_ += surface(i);
       q.e = elements[i];
       q.hasExact = false;
-      if(isTri[i]) {
+      if(isTri[i] && k >= 0 && k < 3) {
+        const triGeometry &g = tri[i];
+        double b0 = g.B[0] - xyzVer[0];
+        double b1 = g.B[1] - xyzVer[1];
+        double b2 = g.B[2] - xyzVer[2];
+        double t = b0 * g.e[0] + b1 * g.e[1] + b2 * g.e[2];
+        double nb = b0 * b0 + b1 * b1 + b2 * b2;
+        // |b x (b + e)|^2 = |b|^2 |e|^2 - (b.e)^2
+        q.s2 = nb * g.e2 - t * t;
+        if(q.s2 < 0) q.s2 = 0; // round-off on degenerate triangles
+        // dots x at A, y at B, z at C, in p0, p1, p2 order
+        double x = nb + t;
+        double y = -t;
+        double z = t + g.e2;
+        if(k == 0) {
+          q.c = x;
+          if(y > q.c) q.c = y;
+          if(z > q.c) q.c = z;
+        }
+        else if(k == 1) {
+          q.c = y;
+          if(x > q.c) q.c = x;
+          if(z > q.c) q.c = z;
+        }
+        else {
+          q.c = y;
+          if(z > q.c) q.c = z;
+          if(x > q.c) q.c = x;
+        }
+        q.isSin2Cos = true;
+      }
+      else if(isTri[i]) {
+        if(k >= 0 && k < 4) {
+          double *pk = &p[12 * i + 3 * k];
+          pk[0] = xyzVer[0];
+          pk[1] = xyzVer[1];
+          pk[2] = xyzVer[2];
+        }
         _minCornerSin2Cos(&p[12 * i], &p[12 * i + 3], &p[12 * i + 6], q.s2,
                           q.c);
         q.isSin2Cos = true;
@@ -672,6 +744,7 @@ struct vertexStar {
         q.val = elements[i]->etaShapeMeasure();
         q.isSin2Cos = false;
       }
+      bool newMin = (i == 0);
       if(i == 0) {
         minq = q;
         // cap the initial minimum at 1; only relevant for element types
@@ -680,8 +753,20 @@ struct vertexStar {
       }
       else if(q.lower(minq, exactTies)) {
         minq = q;
+        newMin = true;
       }
+      if(newMin && oldMinq) {
+        double x, y;
+        if(minq.fastComparable(*oldMinq, x, y) && x > y) return false;
+      }
+      if(k >= 0 && k < 4) {
+        u[4 * i + k] = uvVer.x();
+        v[4 * i + k] = uvVer.y();
+      }
+      surface_ += surface(i);
+      if(oldMinq && surfaceLimit < surface_) return false;
     }
+    return true;
   }
 };
 
@@ -707,7 +792,7 @@ static bool _isItAGoodIdeaToMoveThatVertex(GFace *gf, vertexStar &star,
   double xyz[3] = {gp.x(), gp.y(), gp.z()};
   double surface_new;
   elementQuality minq_new;
-  star.evaluate(after, xyz, surface_new, minq_new);
+  const double maxSurface = (1. + 1.e-10) * surface;
 
   // lower minimum quality than at `before`? With exact near-ties, the exact
   // eta of the minimum at `before` is evaluated with v1 put back there
@@ -724,7 +809,8 @@ static bool _isItAGoodIdeaToMoveThatVertex(GFace *gf, vertexStar &star,
     return qnew < minq.exact();
   };
 
-  if((1. + 1.e-10) * surface < surface_new || worse()) {
+  if(!star.evaluate(after, xyz, surface_new, minq_new, &minq, maxSurface) ||
+     maxSurface < surface_new || worse()) {
     v1->setParameter(0, before.x());
     v1->setParameter(1, before.y());
     v1->setXYZ(pbefore.x(), pbefore.y(), pbefore.z());
@@ -879,7 +965,7 @@ struct p1p2p3 {
 static void _relocate(GFace *gf, MVertex *ver, MElement *const *lt,
                       std::size_t nlt,
                       std::vector<std::pair<MVertex *, SPoint2> > &pts,
-                      vertexStar &star)
+                      vertexStar &star, const double *planeMetric)
 {
   if(ver->onWhat() != gf) return;
   MFaceVertex *fv = dynamic_cast<MFaceVertex *>(ver);
@@ -944,21 +1030,48 @@ static void _relocate(GFace *gf, MVertex *ver, MElement *const *lt,
             });
 
   SPoint2 before(initu, initv);
-  double metric[3];
   SPoint2 after(0, 0);
   double COUNT = 0.0;
   for(auto it = pts.begin(); it != pts.end(); ++it) {
     SPoint2 adj = it->second;
     SVector3 d(adj.x() - before.x(), adj.y() - before.y(), 0.0);
     d.normalize();
-    buildMetric(gf, adj, metric);
+    double metric[3];
+    const double *m = planeMetric;
+    if(!m) {
+      buildMetric(gf, adj, metric);
+      m = metric;
+    }
     const double F =
-      sqrt(metric[0] * d.x() * d.x() + 2 * metric[1] * d.x() * d.y() +
-           metric[2] * d.y() * d.y());
+      sqrt(m[0] * d.x() * d.x() + 2 * m[1] * d.x() * d.y() +
+           m[2] * d.y() * d.y());
     after += adj * F;
     COUNT += F;
   }
   after *= (1.0 / COUNT);
+  // the trial positions only depend on `after` and `before`; when all are
+  // bitwise the current position and its projection is the vertex's current
+  // position, each accepted move would leave the vertex and the star as they
+  // are
+  const int MAXITER = 5;
+  bool stationary = true;
+  double FACTOR = 1.0;
+  for(int ITER = 0; ITER < MAXITER; ITER++) {
+    SPoint2 trial = after * FACTOR + before * (1. - FACTOR);
+    if(!_sameBits(trial.x(), before.x()) ||
+       !_sameBits(trial.y(), before.y())) {
+      stationary = false;
+      break;
+    }
+    FACTOR /= 1.4;
+  }
+  if(stationary) {
+    GPoint gp = gf->point(before);
+    if(!gp.succeeded() || (_sameBits(gp.x(), ver->x()) &&
+                           _sameBits(gp.y(), ver->y()) &&
+                           _sameBits(gp.z(), ver->z())))
+      return;
+  }
   // surface area and minimum quality of the elements around ver at its
   // current position: they only change when a trial move is accepted, in
   // which case _isItAGoodIdeaToMoveThatVertex updates them
@@ -967,8 +1080,7 @@ static void _relocate(GFace *gf, MVertex *ver, MElement *const *lt,
   double surface;
   elementQuality minq;
   star.evaluate(before, xyz0, surface, minq);
-  double FACTOR = 1.0;
-  const int MAXITER = 5;
+  FACTOR = 1.0;
   SPoint2 actual = before;
   for(int ITER = 0; ITER < MAXITER; ITER++) {
     SPoint2 trial = after * FACTOR + before * (1. - FACTOR);
@@ -992,24 +1104,34 @@ void VertexToElementCSR::finalize()
   if(range <= 2 * _pairs.size() + 1024) {
     // the vertex numbers span a compact range (the common case for a freshly
     // generated mesh): distribute the elements with a counting sort, in O(N)
-    std::vector<std::size_t> first(range + 1, 0);
-    std::vector<MVertex *> byNum(range, nullptr);
-    for(std::size_t i = 0; i < _pairs.size(); i++)
-      first[_pairs[i].num - minNum + 1]++;
-    for(std::size_t k = 0; k < range; k++) first[k + 1] += first[k];
-    std::vector<std::size_t> next(first.begin(), first.end() - 1);
-    for(std::size_t i = 0; i < _pairs.size(); i++) {
-      std::size_t k = _pairs[i].num - minNum;
-      byNum[k] = _pairs[i].v;
-      _elements[next[k]++] = _pairs[i].el;
+    const std::size_t total = _pairs.size();
+    _first.resize(range + 1, 0);
+    _vertices.resize(range);
+    for(std::size_t i = 0; i < total; i++) {
+      const std::size_t k = _pairs[i].num - minNum;
+      _first[k + 1]++;
+      _vertices[k] = _pairs[i].v;
     }
+    for(std::size_t k = 0; k < range; k++) _first[k + 1] += _first[k];
+    // scatter backwards so _first[k + 1] becomes the start of bucket k, and
+    // the elements of a bucket keep their insertion order
+    for(std::size_t i = total; i-- > 0;) {
+      const std::size_t k = _pairs[i].num - minNum;
+      _elements[--_first[k + 1]] = _pairs[i].el;
+    }
+    std::size_t kept = 0;
     for(std::size_t k = 0; k < range; k++) {
-      if(first[k + 1] != first[k]) {
-        _vertices.push_back(byNum[k]);
-        _first.push_back(first[k]);
+      const std::size_t beg = _first[k + 1];
+      const std::size_t end = (k + 1 < range) ? _first[k + 2] : total;
+      if(beg != end) {
+        _first[kept] = beg;
+        _vertices[kept] = _vertices[k];
+        kept++;
       }
     }
-    _first.push_back(_pairs.size());
+    _first[kept++] = total;
+    _first.resize(kept);
+    _vertices.resize(kept - 1);
   }
   else {
     // sparse vertex numbers: a stable sort keeps, for each vertex, the
@@ -1054,11 +1176,21 @@ void laplaceSmoothing(GFace *gf, int niter, bool infinity_norm)
   adj.finalize();
   std::vector<std::pair<MVertex *, SPoint2> > pts;
   vertexStar star;
+  // a plane's first derivative is constant, so one metric serves all
+  // vertices and sweeps
+  const double *planeMetric = nullptr;
+  double planeMetricValue[3];
+  if(gf->geomType() == GEntity::Plane && adj.numVertices() > 0) {
+    double uv0[2] = {0., 0.};
+    buildMetric(gf, uv0, planeMetricValue);
+    planeMetric = planeMetricValue;
+  }
   for(int i = 0; i < niter; i++) {
     for(std::size_t j = 0; j < adj.numVertices(); j++) {
       MVertex *v = adj.vertex(j);
       if(vs.find(v) == vs.end()) {
-        _relocate(gf, v, adj.elements(j), adj.numElements(j), pts, star);
+        _relocate(gf, v, adj.elements(j), adj.numElements(j), pts, star,
+                  planeMetric);
       }
     }
   }
@@ -1781,19 +1913,19 @@ void computeElementShapes(GFace *gf, double &worst, double &avg,
   greaterThan = 0;
   for(std::size_t i = 0; i < gf->triangles.size(); i++) {
     MTriangle *t = gf->triangles[i];
-    const MVertex *v0 = t->getVertex(0), *v1 = t->getVertex(1),
-                  *v2 = t->getVertex(2);
+    const MVertex *v0 = t->getCorner(0), *v1 = t->getCorner(1),
+                  *v2 = t->getCorner(2);
     // Same quantity as qmTriangle::gamma (2 * inradius / circumradius), in
     // the algebraically equivalent form 4 |u x v|^2 / (a b c (a + b + c)):
     // one cross product and three square roots instead of three vector
     // normalizations plus three cross-product norms. Values agree to
     // roundoff (max observed difference ~1e-14).
-    const double u1x = v1->x() - v0->x(), u1y = v1->y() - v0->y(),
-                 u1z = v1->z() - v0->z();
-    const double u2x = v2->x() - v0->x(), u2y = v2->y() - v0->y(),
-                 u2z = v2->z() - v0->z();
-    const double u3x = v2->x() - v1->x(), u3y = v2->y() - v1->y(),
-                 u3z = v2->z() - v1->z();
+    const double x0 = v0->x(), y0 = v0->y(), z0 = v0->z();
+    const double x1 = v1->x(), y1 = v1->y(), z1 = v1->z();
+    const double x2 = v2->x(), y2 = v2->y(), z2 = v2->z();
+    const double u1x = x1 - x0, u1y = y1 - y0, u1z = z1 - z0;
+    const double u2x = x2 - x0, u2y = y2 - y0, u2z = z2 - z0;
+    const double u3x = x2 - x1, u3y = y2 - y1, u3z = z2 - z1;
     const double cx = u1y * u2z - u1z * u2y, cy = u1z * u2x - u1x * u2z,
                  cz = u1x * u2y - u1y * u2x;
     const double c2 = cx * cx + cy * cy + cz * cz;

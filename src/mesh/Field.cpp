@@ -652,6 +652,7 @@ public:
 class ThresholdField : public Field {
 protected:
   int _inField;
+  Field *_inFieldPtr;
   double _dMin, _dMax, _lcMin, _lcMax;
   bool _sigmoid, _stopAtDistMax;
 
@@ -667,6 +668,8 @@ public:
   ThresholdField()
   {
     _inField = 0;
+    _inFieldPtr = nullptr;
+    updateNeeded = true;
     _dMin = 1;
     _dMax = 10;
     _lcMin = 0.1;
@@ -674,9 +677,10 @@ public:
     _sigmoid = false;
     _stopAtDistMax = false;
 
-    options["InField"] =
-      new FieldOptionInt(_inField, "Tag of the field computing the input "
-                         "value, usually a distance");
+    options["InField"] = new FieldOptionInt(
+      _inField,
+      "Tag of the field computing the input value, usually a distance",
+      &updateNeeded);
     options["DistMin"] = new FieldOptionDouble(
       _dMin, "Value up to which the mesh size will be SizeMin");
     options["DistMax"] = new FieldOptionDouble(
@@ -697,23 +701,53 @@ public:
 
     // deprecated names
     options["IField"] =
-      new FieldOptionInt(_inField, "[Deprecated]", nullptr, true);
+      new FieldOptionInt(_inField, "[Deprecated]", &updateNeeded, true);
     options["LcMin"] =
       new FieldOptionDouble(_lcMin, "[Deprecated]", nullptr, true);
     options["LcMax"] =
       new FieldOptionDouble(_lcMax, "[Deprecated]", nullptr, true);
   }
+  virtual double lowerBound() const
+  {
+    if(!std::isfinite(_lcMin) || !std::isfinite(_lcMax))
+      return -std::numeric_limits<double>::infinity();
+    double m = std::min(_lcMin, _lcMax);
+    double scale = std::max(std::abs(_lcMin), std::abs(_lcMax));
+    // the interpolation can round a few ulps below the smaller endpoint
+    double lb =
+      m - 16. * std::numeric_limits<double>::epsilon() * scale -
+      16. * std::numeric_limits<double>::denorm_min();
+    return std::min(lb, MAX_LC);
+  }
+  void update()
+  {
+    if(!updateNeeded) return;
+    _inFieldPtr = (_inField == id) ?
+                    nullptr :
+                    GModel::current()->getFields()->get(_inField);
+    updateNeeded = false;
+  }
   using Field::operator();
   double operator()(double x, double y, double z, GEntity *ge = nullptr)
   {
     if(_inField == id) return MAX_LC;
-    Field *field = GModel::current()->getFields()->get(_inField);
+    ensureUpdated();
+    Field *field = _inFieldPtr;
     if(!field) {
-      Msg::Warning("Unknown Field %i", _inField);
-      return MAX_LC;
+      field = GModel::current()->getFields()->get(_inField);
+      if(!field) {
+        Msg::Warning("Unknown Field %i", _inField);
+        return MAX_LC;
+      }
     }
     double d = (*field)(x, y, z, ge);
     if(_stopAtDistMax && d >= _dMax) return MAX_LC;
+    if(!_sigmoid && _dMax > _dMin && std::isfinite(_dMax - _dMin) &&
+       std::isfinite(_lcMin) && std::isfinite(_lcMax) && _lcMin != 0. &&
+       _lcMax != 0.) {
+      if(d <= _dMin) return _lcMin;
+      if(d >= _dMax) return _lcMax;
+    }
     double r = (d - _dMin) / (_dMax - _dMin);
     r = std::max(std::min(r, 1.), 0.);
     double lc;
@@ -1905,6 +1939,9 @@ public:
 
     double v = MAX_LC;
     for(auto f : _fields) {
+      // lowerBound() <= value, so a child bounded at or above v cannot
+      // change the min
+      if(f->lowerBound() >= v) continue;
       if(f->isotropic())
         v = std::min(v, (*f)(x, y, z, ge));
       else {
@@ -2670,11 +2707,10 @@ public:
     ensureUpdated();
     if(!_kdtree) return MAX_LC;
     double pt[3] = {X, Y, Z};
-    nanoflann::KNNResultSet<double> res(1);
     std::size_t index = 0;
-    double outDistSqr;
-    res.init(&index, &outDistSqr);
-    _kdtree->findNeighbors(res, &pt[0], nanoflann::SearchParams(10));
+    double outDistSqr = 0.;
+    const std::size_t hint = _outIndex.load(std::memory_order_relaxed);
+    _kdtree->nearest(&pt[0], index, outDistSqr, hint);
     _outIndex.store(index, std::memory_order_relaxed);
     return sqrt(outDistSqr);
   }
@@ -2839,14 +2875,11 @@ public:
     std::vector<double> sbnd(bnd.size(), 0.), dbnd(bnd.size(), 0.);
     auto &search = (ge->dim() == 2) ? _searchCurves : _searchSurfaces;
     for(std::size_t i = 0; i < bnd.size(); i++) {
-      nanoflann::KNNResultSet<double> res(1);
       std::size_t index = 0;
       double dist2 = 0.;
-      res.init(&index, &dist2);
       auto it = search.find(bnd[i]); // not operator[]: threads read it
       if(it != search.end() && it->second.kdtree) {
-        it->second.kdtree->findNeighbors(res, &pt[0],
-                                         nanoflann::SearchParams(10));
+        it->second.kdtree->nearest(&pt[0], index, dist2);
         sbnd[i] = it->second.sizes[index];
       }
       // "unscale" the boundary size according to the per-entity and/or the

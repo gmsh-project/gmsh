@@ -356,7 +356,8 @@ CondNumBasis::CondNumBasis(int tag, int cnOrder)
   fullMatrix<double> lagPoints; // Sampling points
   gmshGeneratePoints(data, lagPoints);
   _nCondNumNodes = lagPoints.size1();
-  _nMapNodes = BasisFactory::getNodalBasis(tag)->getNumShapeFunctions();
+  const nodalBasis *mapBasis = BasisFactory::getNodalBasis(tag);
+  _nMapNodes = mapBasis->getNumShapeFunctions();
 
   // Store shape function gradients of mapping at condition number nodes
   _gradBasis = BasisFactory::getGradientBasis(tag, data);
@@ -366,6 +367,27 @@ CondNumBasis::CondNumBasis(int tag, int cnOrder)
   const int primMapType = ElementType::getType(parentType, 1, false);
   const nodalBasis *primMapBasis = BasisFactory::getNodalBasis(primMapType);
   _nPrimMapNodes = primMapBasis->getNumShapeFunctions();
+
+  if(_dim == 3 && ElementType::getOrder(tag) >= 1 &&
+     _nMapNodes >= _nPrimMapNodes &&
+     (parentType == TYPE_HEX || parentType == TYPE_PRI) &&
+     ElementType::getSerendipity(tag) < 2) {
+    _affineType = parentType;
+    const fullMatrix<double> &pts = mapBasis->points;
+    _affineCoef.reserve(3 * (_nMapNodes - _nPrimMapNodes));
+    for(int i = _nPrimMapNodes; i < _nMapNodes; i++) {
+      const double u = pts(i, 0), v = pts(i, 1), w = pts(i, 2);
+      if(parentType == TYPE_HEX) {
+        _affineCoef.push_back(0.5 * (u + 1.));
+        _affineCoef.push_back(0.5 * (v + 1.));
+      }
+      else {
+        _affineCoef.push_back(u);
+        _affineCoef.push_back(v);
+      }
+      _affineCoef.push_back(0.5 * (w + 1.));
+    }
+  }
 
   double xBar = 0., yBar = 0., zBar = 0.;
   double barycenter[3] = {0., 0., 0.};
@@ -460,8 +482,17 @@ inline void CondNumBasis::getInvCondNumGeneral(
 
   case 2: {
     fullMatrix<double> dxyzdX(nCondNumNodes, 3), dxyzdY(nCondNumNodes, 3);
-    dSMat_dX.mult(nodesXYZ, dxyzdX);
-    dSMat_dY.mult(nodesXYZ, dxyzdY);
+    bool sep = false;
+    if(nCondNumNodes == _gradBasis->getNumSamplingPoints() &&
+       &dSMat_dX == &_gradBasis->dShapeIdealMat_dX &&
+       &dSMat_dY == &_gradBasis->dShapeIdealMat_dY &&
+       &dSMat_dZ == &_gradBasis->dShapeIdealMat_dZ)
+      sep = _gradBasis->getSeparableGradients(nodesXYZ, true, &dxyzdX, &dxyzdY,
+                                              nullptr);
+    if(!sep) {
+      dSMat_dX.mult(nodesXYZ, dxyzdX);
+      dSMat_dY.mult(nodesXYZ, dxyzdY);
+    }
     for(int i = 0; i < nCondNumNodes; i++) {
       const double &dxdX = dxyzdX(i, 0), &dydX = dxyzdX(i, 1),
                    &dzdX = dxyzdX(i, 2);
@@ -482,9 +513,18 @@ inline void CondNumBasis::getInvCondNumGeneral(
     }
     fullMatrix<double> dxyzdX(nCondNumNodes, 3), dxyzdY(nCondNumNodes, 3),
       dxyzdZ(nCondNumNodes, 3);
-    dSMat_dX.mult(nodesXYZ, dxyzdX);
-    dSMat_dY.mult(nodesXYZ, dxyzdY);
-    dSMat_dZ.mult(nodesXYZ, dxyzdZ);
+    bool sep = false;
+    if(nCondNumNodes == _gradBasis->getNumSamplingPoints() &&
+       &dSMat_dX == &_gradBasis->dShapeIdealMat_dX &&
+       &dSMat_dY == &_gradBasis->dShapeIdealMat_dY &&
+       &dSMat_dZ == &_gradBasis->dShapeIdealMat_dZ)
+      sep = _gradBasis->getSeparableGradients(nodesXYZ, true, &dxyzdX, &dxyzdY,
+                                              &dxyzdZ);
+    if(!sep) {
+      dSMat_dX.mult(nodesXYZ, dxyzdX);
+      dSMat_dY.mult(nodesXYZ, dxyzdY);
+      dSMat_dZ.mult(nodesXYZ, dxyzdZ);
+    }
     for(int i = 0; i < nCondNumNodes; i++) {
       const double &dxdX = dxyzdX(i, 0), &dydX = dxyzdX(i, 1),
                    &dzdX = dxyzdX(i, 2);
@@ -531,6 +571,62 @@ namespace {
                                   dxyz[1][0], dxyz[1][1], dxyz[1][2],
                                   dxyz[2][0], dxyz[2][1], dxyz[2][2]);
   }
+
+  // True when the primary corners form an affine image of the reference
+  // hexahedron or prism and the high-order nodes lie on that map within a
+  // tight tolerance relative to the element size. The mapping Jacobian and
+  // hence the signed inverse condition number are then constant.
+  bool isAffine3D(int nPrimMapNodes, int affineType,
+                  const std::vector<double> &highOrderCoef,
+                  const double (*nodesXYZ)[3])
+  {
+    if(!affineType) return false;
+    const double *p0 = nodesXYZ[0];
+    double bu[3], bv[3], bw[3];
+    for(int k = 0; k < 3; k++) {
+      bu[k] = nodesXYZ[1][k] - p0[k];
+      if(affineType == TYPE_HEX) {
+        bv[k] = nodesXYZ[3][k] - p0[k];
+        bw[k] = nodesXYZ[4][k] - p0[k];
+      }
+      else {
+        bv[k] = nodesXYZ[2][k] - p0[k];
+        bw[k] = nodesXYZ[3][k] - p0[k];
+      }
+    }
+    auto normSq = [](const double v[3]) {
+      return v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    };
+    const double buSq = normSq(bu), bvSq = normSq(bv), bwSq = normSq(bw);
+    double scaleSq = std::min(buSq, std::min(bvSq, bwSq));
+    if(!(scaleSq > 0.)) return false;
+    // Deviations are bounded by 1e-13 of the shortest edge, so the constant
+    // value stays within the quality precision even for stretched elements.
+    const double tolSq = 1.e-26 * scaleSq;
+    auto onMap = [&](int i, double cu, double cv, double cw) {
+      double rSq = 0.;
+      for(int k = 0; k < 3; k++) {
+        const double d =
+          nodesXYZ[i][k] - p0[k] - cu * bu[k] - cv * bv[k] - cw * bw[k];
+        rSq += d * d;
+      }
+      return rSq <= tolSq;
+    };
+    if(affineType == TYPE_HEX) {
+      if(!onMap(2, 1., 1., 0.) || !onMap(5, 1., 0., 1.) ||
+         !onMap(6, 1., 1., 1.) || !onMap(7, 0., 1., 1.))
+        return false;
+    }
+    else {
+      if(!onMap(4, 1., 0., 1.) || !onMap(5, 0., 1., 1.)) return false;
+    }
+    const double *coef = highOrderCoef.data();
+    const int nHO = (int)highOrderCoef.size() / 3;
+    for(int i = 0; i < nHO; i++, coef += 3) {
+      if(!onMap(nPrimMapNodes + i, coef[0], coef[1], coef[2])) return false;
+    }
+    return true;
+  }
 } // namespace
 
 bool CondNumBasis::getSignedInvCondNumRange3D(const double (*nodesXYZ)[3],
@@ -539,6 +635,19 @@ bool CondNumBasis::getSignedInvCondNumRange3D(const double (*nodesXYZ)[3],
 {
   if(_stencilStart.empty() || ElementType::getParentType(_tag) == TYPE_TRIH)
     return false;
+  if(_affineType &&
+     isAffine3D(_nPrimMapNodes, _affineType, _affineCoef, nodesXYZ)) {
+    // The value is mathematically constant over the element; one sample point
+    // keeps the same stencil formula and sign convention as the loop below.
+    const double iCN =
+      signedInvCondNumAt(_stencil.data() + _stencilStart[0],
+                         _stencil.data() + _stencilStart[1], nodesXYZ);
+    // Keep degenerate elements on the generic loop.
+    if(std::fabs(iCN) > 1.e-12) {
+      iCNMin = iCNMax = iCN;
+      return true;
+    }
+  }
   for(int i = 0; i < _nCondNumNodes; i++) {
     const double iCN =
       signedInvCondNumAt(_stencil.data() + _stencilStart[i],
@@ -612,8 +721,17 @@ inline void CondNumBasis::getInvCondNumAndGradientsGeneral(
 
   case 2: {
     fullMatrix<double> dxyzdX(nCondNumNodes, 3), dxyzdY(nCondNumNodes, 3);
-    dSMat_dX.mult(nodesXYZ, dxyzdX);
-    dSMat_dY.mult(nodesXYZ, dxyzdY);
+    bool sep = false;
+    if(nCondNumNodes == _gradBasis->getNumSamplingPoints() &&
+       &dSMat_dX == &_gradBasis->dShapeIdealMat_dX &&
+       &dSMat_dY == &_gradBasis->dShapeIdealMat_dY &&
+       &dSMat_dZ == &_gradBasis->dShapeIdealMat_dZ)
+      sep = _gradBasis->getSeparableGradients(nodesXYZ, true, &dxyzdX, &dxyzdY,
+                                              nullptr);
+    if(!sep) {
+      dSMat_dX.mult(nodesXYZ, dxyzdX);
+      dSMat_dY.mult(nodesXYZ, dxyzdY);
+    }
     for(int i = 0; i < nCondNumNodes; i++) {
       const double &dxdX = dxyzdX(i, 0), &dydX = dxyzdX(i, 1),
                    &dzdX = dxyzdX(i, 2);
@@ -641,9 +759,18 @@ inline void CondNumBasis::getInvCondNumAndGradientsGeneral(
     }
     fullMatrix<double> dxyzdX(nCondNumNodes, 3), dxyzdY(nCondNumNodes, 3),
       dxyzdZ(nCondNumNodes, 3);
-    dSMat_dX.mult(nodesXYZ, dxyzdX);
-    dSMat_dY.mult(nodesXYZ, dxyzdY);
-    dSMat_dZ.mult(nodesXYZ, dxyzdZ);
+    bool sep = false;
+    if(nCondNumNodes == _gradBasis->getNumSamplingPoints() &&
+       &dSMat_dX == &_gradBasis->dShapeIdealMat_dX &&
+       &dSMat_dY == &_gradBasis->dShapeIdealMat_dY &&
+       &dSMat_dZ == &_gradBasis->dShapeIdealMat_dZ)
+      sep = _gradBasis->getSeparableGradients(nodesXYZ, true, &dxyzdX, &dxyzdY,
+                                              &dxyzdZ);
+    if(!sep) {
+      dSMat_dX.mult(nodesXYZ, dxyzdX);
+      dSMat_dY.mult(nodesXYZ, dxyzdY);
+      dSMat_dZ.mult(nodesXYZ, dxyzdZ);
+    }
     for(int i = 0; i < nCondNumNodes; i++) {
       const double &dxdX = dxyzdX(i, 0), &dydX = dxyzdX(i, 1),
                    &dzdX = dxyzdX(i, 2);
